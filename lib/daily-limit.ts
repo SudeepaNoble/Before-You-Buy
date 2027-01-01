@@ -183,6 +183,47 @@ export class RedisDailyLimitStore implements DailyLimitStore {
   }
 }
 
+/**
+ * Development-only fallback. Production always requires the shared Upstash
+ * store so the public daily limit remains consistent across instances.
+ */
+export class InMemoryDailyLimitStore implements DailyLimitStore {
+  private readonly buckets = new Map<string, { completed: number; pending: number }>();
+
+  async reserve(keys: DailyLimitStoreKeys, timing: DailyLimitStoreTiming) {
+    const bucket = this.getBucket(keys.completedKey);
+    if (bucket.completed >= timing.limit || bucket.completed + bucket.pending >= timing.limit) {
+      return { allowed: false, remaining: 0 };
+    }
+
+    bucket.pending += 1;
+    return {
+      allowed: true,
+      remaining: Math.max(0, timing.limit - bucket.completed - bucket.pending),
+    };
+  }
+
+  async complete(keys: DailyLimitStoreKeys, timing: DailyLimitStoreTiming) {
+    const bucket = this.getBucket(keys.completedKey);
+    bucket.pending = Math.max(0, bucket.pending - 1);
+    bucket.completed += 1;
+    return { remaining: Math.max(0, timing.limit - bucket.completed) };
+  }
+
+  async release(keys: DailyLimitStoreKeys) {
+    const bucket = this.getBucket(keys.completedKey);
+    bucket.pending = Math.max(0, bucket.pending - 1);
+  }
+
+  private getBucket(key: string) {
+    const existing = this.buckets.get(key);
+    if (existing) return existing;
+    const bucket = { completed: 0, pending: 0 };
+    this.buckets.set(key, bucket);
+    return bucket;
+  }
+}
+
 export class DailyRecommendationLimiter {
   constructor(
     private readonly store: DailyLimitStore,
@@ -241,6 +282,13 @@ export function getDailyRecommendationLimiter() {
   const salt = process.env.RATE_LIMIT_SALT;
 
   if (!redisUrl || !redisToken || !salt) {
+    if (process.env.NODE_ENV !== "production") {
+      cachedLimiter = new DailyRecommendationLimiter(
+        new InMemoryDailyLimitStore(),
+        "local-development-salt",
+      );
+      return cachedLimiter;
+    }
     throw new DailyLimitConfigurationError();
   }
 
